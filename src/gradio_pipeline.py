@@ -256,7 +256,7 @@ class GradioPipeline(LivePortraitPipeline):
         if input_head_pitch_variation is None or input_head_yaw_variation is None or input_head_roll_variation is None:
             raise gr.Error("Invalid relative pose input 💥!", duration=5)
         # disposable feature
-        f_s_user, x_s_user, R_s_user, R_d_user, x_s_info, source_lmk_user, crop_M_c2o, mask_ori, img_rgb = \
+        f_s_user, x_s_user, R_s_user, R_d_user, x_s_info, source_lmk_user, crop_M_c2o, mask_ori, img_rgb, source_eye_ratio, source_lip_ratio = \
             self.prepare_retargeting_image(
                 input_image, input_head_pitch_variation, input_head_yaw_variation, input_head_roll_variation, retargeting_source_scale, flag_do_crop=flag_do_crop_input_retargeting_image)
 
@@ -348,7 +348,7 @@ class GradioPipeline(LivePortraitPipeline):
             self.cropper.update_config(self.args.__dict__)
             inference_cfg = self.live_portrait_wrapper.inference_cfg
             ######## process source portrait ########
-            img_rgb = load_img_online(input_image, mode='rgb', max_dim=1280, n=2)
+            img_rgb = load_img_online(input_image, mode='rgb', max_dim=0, n=2)
             if flag_do_crop:
                 crop_info = self.cropper.crop_source_image(img_rgb, self.cropper.crop_cfg)
                 I_s = self.live_portrait_wrapper.prepare_source(crop_info['img_crop_256x256'])
@@ -360,6 +360,11 @@ class GradioPipeline(LivePortraitPipeline):
                 source_lmk_user = self.cropper.calc_lmk_from_cropped_image(img_rgb)
                 crop_M_c2o = None
                 mask_ori = None
+            source_eye_ratio = calc_eye_close_ratio(source_lmk_user[None])
+            source_lip_ratio = calc_lip_close_ratio(source_lmk_user[None])
+            self.source_eye_ratio = round(float(source_eye_ratio.mean()), 2)
+            self.source_lip_ratio = round(float(source_lip_ratio[0][0]), 2)
+            log("Calculating eyes-open and lip-open ratios successfully!")
             x_s_info = self.live_portrait_wrapper.get_kp_info(I_s)
             x_d_info_user_pitch = x_s_info['pitch'] + input_head_pitch_variation
             x_d_info_user_yaw = x_s_info['yaw'] + input_head_yaw_variation
@@ -369,9 +374,117 @@ class GradioPipeline(LivePortraitPipeline):
             ############################################
             f_s_user = self.live_portrait_wrapper.extract_feature_3d(I_s)
             x_s_user = self.live_portrait_wrapper.transform_keypoint(x_s_info)
-            return f_s_user, x_s_user, R_s_user, R_d_user, x_s_info, source_lmk_user, crop_M_c2o, mask_ori, img_rgb
+            return f_s_user, x_s_user, R_s_user, R_d_user, x_s_info, source_lmk_user, crop_M_c2o, mask_ori, img_rgb, self.source_eye_ratio, self.source_lip_ratio
         else:
             raise gr.Error("Please upload a source portrait as the retargeting input 🤗🤗🤗", duration=5)
+
+    @torch.no_grad()
+    def execute_image_retargeting_from_prepared_source(
+        self,
+        prepared_source,
+        input_eye_ratio: float,
+        input_lip_ratio: float,
+        input_head_pitch_variation: float,
+        input_head_yaw_variation: float,
+        input_head_roll_variation: float,
+        mov_x: float,
+        mov_y: float,
+        mov_z: float,
+        lip_variation_zero: float,
+        lip_variation_one: float,
+        lip_variation_two: float,
+        lip_variation_three: float,
+        smile: float,
+        wink: float,
+        eyebrow: float,
+        eyeball_direction_x: float,
+        eyeball_direction_y: float,
+        flag_stitching_retargeting_input=True,
+        flag_do_crop_input_retargeting_image=True):
+        """Retarget a source image using already prepared source tensors."""
+        if input_head_pitch_variation is None or input_head_yaw_variation is None or input_head_roll_variation is None:
+            raise gr.Error("Invalid relative pose input 💥!", duration=5)
+
+        f_s_user, x_s_user, R_s_user, _, x_s_info, source_lmk_user, crop_M_c2o, mask_ori, img_rgb, *rest = prepared_source
+        if len(rest) >= 2:
+            source_eye_ratio, source_lip_ratio = rest[-2:]
+        else:
+            source_eye_ratio = self.source_eye_ratio
+            source_lip_ratio = self.source_lip_ratio
+
+        if input_eye_ratio is None or input_lip_ratio is None:
+            raise gr.Error("Invalid ratio input 💥!", duration=5)
+
+        device = self.live_portrait_wrapper.device
+        x_s_user = x_s_user.to(device)
+        f_s_user = f_s_user.to(device)
+        R_s_user = R_s_user.to(device)
+        mov_x = torch.tensor(mov_x).to(device)
+        mov_y = torch.tensor(mov_y).to(device)
+        mov_z = torch.tensor(mov_z).to(device)
+        eyeball_direction_x = torch.tensor(eyeball_direction_x).to(device)
+        eyeball_direction_y = torch.tensor(eyeball_direction_y).to(device)
+        smile = torch.tensor(smile).to(device)
+        wink = torch.tensor(wink).to(device)
+        eyebrow = torch.tensor(eyebrow).to(device)
+        lip_variation_zero = torch.tensor(lip_variation_zero).to(device)
+        lip_variation_one = torch.tensor(lip_variation_one).to(device)
+        lip_variation_two = torch.tensor(lip_variation_two).to(device)
+        lip_variation_three = torch.tensor(lip_variation_three).to(device)
+
+        x_d_info_user_pitch = x_s_info['pitch'] + input_head_pitch_variation
+        x_d_info_user_yaw = x_s_info['yaw'] + input_head_yaw_variation
+        x_d_info_user_roll = x_s_info['roll'] + input_head_roll_variation
+        R_d_user = get_rotation_matrix(x_d_info_user_pitch, x_d_info_user_yaw, x_d_info_user_roll)
+
+        x_c_s = x_s_info['kp'].to(device)
+        delta_new = x_s_info['exp'].to(device)
+        scale_new = x_s_info['scale'].to(device)
+        t_new = x_s_info['t'].to(device)
+        R_d_new = (R_d_user @ R_s_user.permute(0, 2, 1)) @ R_s_user
+
+        if eyeball_direction_x != 0 or eyeball_direction_y != 0:
+            delta_new = self.update_delta_new_eyeball_direction(eyeball_direction_x, eyeball_direction_y, delta_new)
+        if smile != 0:
+            delta_new = self.update_delta_new_smile(smile, delta_new)
+        if wink != 0:
+            delta_new = self.update_delta_new_wink(wink, delta_new)
+        if eyebrow != 0:
+            delta_new = self.update_delta_new_eyebrow(eyebrow, delta_new)
+        if lip_variation_zero != 0:
+            delta_new = self.update_delta_new_lip_variation_zero(lip_variation_zero, delta_new)
+        if lip_variation_one !=  0:
+            delta_new = self.update_delta_new_lip_variation_one(lip_variation_one, delta_new)
+        if lip_variation_two != 0:
+            delta_new = self.update_delta_new_lip_variation_two(lip_variation_two, delta_new)
+        if lip_variation_three != 0:
+            delta_new = self.update_delta_new_lip_variation_three(lip_variation_three, delta_new)
+        if mov_x != 0:
+            delta_new = self.update_delta_new_mov_x(-mov_x, delta_new)
+        if mov_y !=0 :
+            delta_new = self.update_delta_new_mov_y(mov_y, delta_new)
+
+        x_d_new = mov_z * scale_new * (x_c_s @ R_d_new + delta_new) + t_new
+        eyes_delta, lip_delta = None, None
+        if abs(input_eye_ratio - source_eye_ratio) > 0.05:
+            combined_eye_ratio_tensor = self.live_portrait_wrapper.calc_combined_eye_ratio([[float(input_eye_ratio)]], source_lmk_user)
+            eyes_delta = self.live_portrait_wrapper.retarget_eye(x_s_user, combined_eye_ratio_tensor)
+        if abs(input_lip_ratio - source_lip_ratio) > 0.05:
+            combined_lip_ratio_tensor = self.live_portrait_wrapper.calc_combined_lip_ratio([[float(input_lip_ratio)]], source_lmk_user)
+            lip_delta = self.live_portrait_wrapper.retarget_lip(x_s_user, combined_lip_ratio_tensor)
+            print(lip_delta)
+        x_d_new = x_d_new + \
+                (eyes_delta if eyes_delta is not None else 0) + \
+                (lip_delta if lip_delta is not None else 0)
+
+        if flag_stitching_retargeting_input:
+            x_d_new = self.live_portrait_wrapper.stitching(x_s_user, x_d_new)
+        out = self.live_portrait_wrapper.warp_decode(f_s_user, x_s_user, x_d_new)
+        out = self.live_portrait_wrapper.parse_output(out['out'])[0]
+        if flag_do_crop_input_retargeting_image:
+            out_to_ori_blend = paste_back(out, crop_M_c2o, img_rgb, mask_ori)
+            return out_to_ori_blend
+        return out
 
     @torch.no_grad()
     def init_retargeting_image(self, retargeting_source_scale: float, source_eye_ratio: float, source_lip_ratio:float, input_image = None):
@@ -383,7 +496,7 @@ class GradioPipeline(LivePortraitPipeline):
             self.cropper.update_config(self.args.__dict__)
             # inference_cfg = self.live_portrait_wrapper.inference_cfg
             ######## process source portrait ########
-            img_rgb = load_img_online(input_image, mode='rgb', max_dim=1280, n=16)
+            img_rgb = load_img_online(input_image, mode='rgb', max_dim=0, n=16)
             log(f"Load source image from {input_image}.")
             crop_info = self.cropper.crop_source_image(img_rgb, self.cropper.crop_cfg)
             if crop_info is None:

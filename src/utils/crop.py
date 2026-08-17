@@ -415,9 +415,16 @@ def prepare_paste_back(mask_crop, crop_M_c2o, dsize):
     return mask_ori
 
 def paste_back(img_crop, M_c2o, img_ori, mask_ori):
-    """paste back the image
+    """paste back the face crop with pure frames and sharper edges
     """
     dsize = (img_ori.shape[1], img_ori.shape[0])
-    result = _transform_img(img_crop, M_c2o, dsize=dsize)
-    result = np.clip(mask_ori * result + (1 - mask_ori) * img_ori, 0, 255).astype(np.uint8)
+    result = _transform_img(img_crop, M_c2o, dsize=dsize, flags=cv2.INTER_LANCZOS4)
+
+    if mask_ori.ndim == 3:
+        mask = np.mean(mask_ori, axis=2, keepdims=True)
+    else:
+        mask = mask_ori[..., None]
+    mask = (mask > 0.5).astype(np.float32)
+
+    result = np.clip(mask * result + (1 - mask) * img_ori, 0, 255).astype(np.uint8)
     return result

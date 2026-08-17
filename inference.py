@@ -6,6 +6,7 @@ The entrance of humans
 
 import os
 import os.path as osp
+# pyrefly: ignore [missing-import]
 import tyro
 import subprocess
 from src.config.argument_config import ArgumentConfig
